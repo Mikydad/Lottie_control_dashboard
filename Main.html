@@ -1,0 +1,540 @@
+<!-- // Build a web app that lets the user upload a Lottie JSON file (Bodymovin export)
+// and automatically generates a dynamic UI for all controllable properties.
+//
+// Core requirements:
+// 1. UI
+//    - Drag-and-drop or file-picker for uploading a .json animation.
+//    - Render the Lottie using lottie-web inside a preview area.
+//    - Side panel that auto-lists all detected editable properties:
+//        • Text layers → editable content, color, size, stroke color/width.
+//        • Shape fills/strokes/gradients → color pickers.
+//        • Global controls → speed, loop, direction, background, size, renderer type.
+//    - Buttons for play / pause / stop.
+//    - “Replace Color Everywhere” and “Download Modified JSON” actions.
+//
+// 2. Detection logic
+//    - Parse the uploaded JSON and build a manifest of controllable items.
+//      Example structure:
+//      {
+//        texts: [{name, path, text, color, size, strokeColor, strokeWidth}],
+//        shapes: [{layerName, shapeName, type, color}],
+//        globals: {width, height, background, speed, loop}
+//      }
+//    - For each item in the manifest, render proper inputs in the UI.
+//    - When any input changes, update the JSON in memory and re-render the Lottie.
+//
+// 3. Apply changes
+//    - Implement helper functions:
+//        • hexToRGBA01(hex) → [r,g,b,a] in 0–1
+//        • rgba01ToHex([r,g,b,a]) → hex string
+//        • walkShapes(items, fn) → recursively traverse groups
+//        • applyTextProps(layer, props)
+//        • applyShapeColor(layer, shapeName, color)
+//    - Ensure updates happen before re-loading animation with lottie.loadAnimation.
+//
+// 4. Optional extras
+//    - Support exporting the current config as a JSON manifest.
+//    - Auto-detect multiple text layers and let user rename them in UI.
+//    - Style the panel with a dark theme using CSS grid/flexbox.
+//
+// Use plain HTML + JavaScript (or React if desired) with lottie-web from CDN.
+// The final result should be a single self-contained page that works locally in a browser
+// and behaves like a “Lottie control dashboard” -->
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Lottie Control Dashboard</title>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;600&display=swap" rel="stylesheet">
+<style>
+    :root{--bg:#0b0f12;--panel:#0f1418;--muted:#9aa6b2;--accent:#00d1ff;--card:#11161a}
+    *{box-sizing:border-box;font-family:Inter,system-ui,Segoe UI,Roboto,Helvetica,Arial,sans-serif;color:#e6eef3}
+    html,body{height:100%;margin:0;background:linear-gradient(180deg,#071017 0%, #07121a 100%);}
+    .app{display:grid;grid-template-columns:1fr 360px;gap:18px;padding:18px;height:100vh}
+    .left{display:flex;flex-direction:column;gap:12px}
+    .uploader{background:linear-gradient(180deg,#0b1114,#071218);border:1px dashed rgba(255,255,255,0.04);padding:14px;border-radius:8px;display:flex;gap:12px;align-items:center}
+    .drop{flex:1;padding:18px;border-radius:6px;border:2px dashed rgba(255,255,255,0.03);text-align:center;color:var(--muted);cursor:pointer}
+    .controls{display:flex;gap:8px;align-items:center}
+    button,select,input[type=range]{background:var(--card);border:1px solid rgba(255,255,255,0.04);color:inherit;padding:8px;border-radius:6px;cursor:pointer}
+    .preview{background:var(--panel);border-radius:10px;padding:12px;flex:1;display:flex;flex-direction:column}
+    #lottiePreview{background:transparent;border-radius:6px;flex:1;display:flex;align-items:center;justify-content:center}
+    .side{background:linear-gradient(180deg,#071217,#061018);padding:14px;border-radius:10px;border:1px solid rgba(255,255,255,0.04);overflow:auto}
+    h3{margin:8px 0;color:var(--accent);font-size:13px}
+    .section{margin-bottom:12px}
+    .field{display:flex;align-items:center;gap:8px;margin:6px 0}
+    .field label{min-width:120px;color:var(--muted);font-size:13px}
+    .list-item{background:rgba(255,255,255,0.02);padding:8px;border-radius:6px;margin:6px 0}
+    .color-input{width:56px;height:32px;border-radius:6px;border:none;padding:0}
+    .text-input{flex:1;padding:8px;border-radius:6px;border:1px solid rgba(255,255,255,0.04);background:transparent;color:inherit}
+    .muted{color:var(--muted);font-size:13px}
+    footer{color:var(--muted);font-size:12px;text-align:center;padding-top:6px}
+    .small{font-size:12px}
+</style>
+</head>
+<body>
+<div class="app">
+    <div class="left">
+        <div class="uploader">
+            <div style="width:36px;height:36px;border-radius:6px;background:linear-gradient(45deg,var(--accent),#6b7cff)"></div>
+            <div class="drop" id="dropZone">Drag & drop a Lottie JSON here, or click to pick a file</div>
+            <input id="fileInput" type="file" accept=".json" style="display:none">
+        </div>
+
+        <div class="preview">
+            <div style="display:flex;gap:8px;align-items:center">
+                <div class="controls">
+                    <button id="playBtn">Play</button>
+                    <button id="pauseBtn">Pause</button>
+                    <button id="stopBtn">Stop</button>
+                </div>
+                <div style="margin-left:auto;display:flex;gap:8px;align-items:center">
+                    <label class="muted small">Speed</label>
+                    <input id="speedRange" type="range" min="0.1" max="3" step="0.1" value="1">
+                    <label class="muted small">Loop</label>
+                    <select id="loopSelect"><option value="true">On</option><option value="false">Off</option></select>
+                    <select id="directionSelect"><option value="1">Forward</option><option value="-1">Reverse</option></select>
+                </div>
+            </div>
+
+            <div id="lottiePreview" style="height:100%;min-height:320px;border-radius:8px;overflow:hidden"></div>
+        </div>
+
+        <div style="display:flex;gap:8px;margin-top:6px">
+            <button id="replaceColorBtn">Replace Color Everywhere</button>
+            <button id="downloadBtn">Download Modified JSON</button>
+            <button id="resetBtn">Reset</button>
+        </div>
+        <footer>Drop a Bodymovin JSON to begin. Changes update the preview and the in-memory JSON.</footer>
+    </div>
+
+    <div class="side" id="sidePanel">
+        <h3>Detected Properties</h3>
+        <div id="globals" class="section"></div>
+        <div id="texts" class="section"></div>
+        <div id="shapes" class="section"></div>
+    </div>
+</div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/bodymovin/5.10.1/lottie.min.js"></script>
+<script>
+/* Lottie Control Dashboard
+     Implements:
+     - Upload (drag/drop or picker)
+     - Parse JSON to manifest of texts/shapes/globals
+     - Dynamic UI for editing properties
+     - Apply changes to in-memory JSON and reload Lottie
+     - Replace color everywhere and download modified JSON
+*/
+
+/* Globals */
+let originalJson = null;
+let workingJson = null;
+let animation = null;
+let manifest = {texts:[], shapes:[], globals:{}};
+const previewEl = document.getElementById('lottiePreview');
+
+/* Utility conversion helpers */
+function clamp(v,a,b){return Math.max(a,Math.min(b,v))}
+function hexToRGBA01(hex){
+    if(!hex) return [0,0,0,1];
+    hex = hex.replace('#','');
+    if(hex.length===3) hex = hex.split('').map(c=>c+c).join('');
+    let r = parseInt(hex.substring(0,2),16)/255;
+    let g = parseInt(hex.substring(2,4),16)/255;
+    let b = parseInt(hex.substring(4,6),16)/255;
+    let a = 1;
+    if(hex.length===8) a = parseInt(hex.substring(6,8),16)/255;
+    return [r,g,b,a];
+}
+function rgba01ToHex([r,g,b,a=1]){
+    r = clamp(Math.round(r*255),0,255); g = clamp(Math.round(g*255),0,255); b = clamp(Math.round(b*255),0,255);
+    if(a===1) return '#' + [r,g,b].map(x=>x.toString(16).padStart(2,'0')).join('');
+    let aa = clamp(Math.round(a*255),0,255);
+    return '#' + [r,g,b,aa].map(x=>x.toString(16).padStart(2,'0')).join('');
+}
+
+/* Walking helper to traverse shapes recursively */
+function walkShapes(items, fn, parentLayer){
+    if(!Array.isArray(items)) return;
+    items.forEach(item=>{
+        fn(item, parentLayer);
+        if(item.it) walkShapes(item.it, fn, parentLayer);
+        if(item.ty === 'gr' && item.it) walkShapes(item.it, fn, parentLayer);
+    });
+}
+
+/* Apply functions */
+function applyTextProps(layer, props){
+    // Text layer stored in layer.t.d.k[0].s (sometimes array)
+    try{
+        const textData = layer.t && layer.t.d && layer.t.d.k && layer.t.d.k[0] && layer.t.d.k[0].s;
+        if(!textData) return;
+        if(props.text !== undefined) textData.t = props.text;
+        if(props.size !== undefined) textData.s = props.size;
+        if(props.color !== undefined){
+            const rgba = hexToRGBA01(props.color);
+            textData.fc = [rgba[0],rgba[1],rgba[2]];
+        }
+        if(props.strokeColor !== undefined) {
+            const rgba = hexToRGBA01(props.strokeColor);
+            textData.sc = [rgba[0],rgba[1],rgba[2]];
+        }
+        if(props.strokeWidth !== undefined) textData.sw = props.strokeWidth;
+    }catch(e){console.warn('applyTextProps error',e)}
+}
+
+function applyShapeColor(shapeObj, colorHex){
+    if(!shapeObj) return;
+    // Fills: ty === 'fl' with c.k = [r,g,b,a]
+    if(shapeObj.ty === 'fl' || shapeObj.ty === 'st' || shapeObj.ty === 'gf' || shapeObj.ty === 'gs'){
+        const rgba = hexToRGBA01(colorHex);
+        if(shapeObj.c && Array.isArray(shapeObj.c.k)) {
+            // c.k may be [r,g,b] or [ [frame,k], ... ]: handle simple case
+            if(typeof shapeObj.c.k[0] === 'number'){
+                shapeObj.c.k[0] = rgba[0]; shapeObj.c.k[1] = rgba[1]; shapeObj.c.k[2] = rgba[2];
+            } else {
+                // animated - set first frame static color (best effort)
+                if(Array.isArray(shapeObj.c.k) && shapeObj.c.k.length) {
+                    const k0 = shapeObj.c.k[0];
+                    if(k0.s) { k0.s[0] = rgba[0]; k0.s[1] = rgba[1]; k0.s[2] = rgba[2]; }
+                }
+            }
+        }
+        if(shapeObj.o !== undefined) {} // opacity separate
+        // For strokes 'st', width may exist as w
+        return;
+    }
+}
+
+/* Parse JSON into manifest */
+function buildManifest(json){
+    const texts = [];
+    const shapes = [];
+    const globals = {
+        w: json.w, h: json.h, fr: json.fr,
+        bg: json.bg || null,
+        speed: 1,
+        loop: true
+    };
+
+    (json.layers || []).forEach(layer=>{
+        // Text layers
+        if(layer.ty === 5 || (layer.t && layer.t.d)){
+            const textData = layer.t && layer.t.d && layer.t.d.k && layer.t.d.k[0] && layer.t.d.k[0].s;
+            const text = textData ? (textData.t || '') : '';
+            const size = textData ? (textData.s || 24) : 24;
+            let color = '#ffffff', strokeColor = '#000000', strokeWidth = 0;
+            if(textData && textData.fc) color = rgba01ToHex([textData.fc[0]||0, textData.fc[1]||0, textData.fc[2]||0,1]);
+            if(textData && textData.sc) strokeColor = rgba01ToHex([textData.sc[0]||0, textData.sc[1]||0, textData.sc[2]||0,1]);
+            if(textData && typeof textData.sw !== 'undefined') strokeWidth = textData.sw;
+            texts.push({name: layer.nm || ('Text ' + layer.ind), index: layer.ind, id: layer.ind, text, color, size, strokeColor, strokeWidth});
+        }
+
+        // Shapes: inspect shapes in shapes property for shape layers
+        if(layer.shapes) {
+            walkShapes(layer.shapes, (shape, parent)=>{
+                if(shape.ty === 'fl' || shape.ty === 'st' || shape.ty === 'gf' || shape.ty === 'gs') {
+                    // get representative color
+                    let hex = '#ffffff';
+                    if(shape.c && Array.isArray(shape.c.k)){
+                        const k = shape.c.k;
+                        if(typeof k[0] === 'number') hex = rgba01ToHex([k[0],k[1],k[2],1]);
+                        else if(k[0] && k[0].s) hex = rgba01ToHex([k[0].s[0],k[0].s[1],k[0].s[2],1]);
+                    }
+                    shapes.push({layerName: layer.nm || ('Layer ' + layer.ind), layerIndex: layer.ind, type: shape.ty, shapeObj: shape, color: hex});
+                }
+            }, layer);
+        }
+    });
+
+    manifest = {texts, shapes, globals};
+    return manifest;
+}
+
+/* Render the side panel based on manifest */
+function renderPanel(){
+    const gEl = document.getElementById('globals'); gEl.innerHTML = '';
+    const tEl = document.getElementById('texts'); tEl.innerHTML = '';
+    const sEl = document.getElementById('shapes'); sEl.innerHTML = '';
+
+    // Globals – now editable width/height
+    const gl = document.createElement('div');
+    gl.innerHTML = `
+        <div class="field">
+            <label>Width</label>
+            <input
+                id="canvasWidth"
+                class="text-input small"
+                type="number"
+                min="1"
+                value="${manifest.globals.w || 0}"
+            >
+        </div>
+        <div class="field">
+            <label>Height</label>
+            <input
+                id="canvasHeight"
+                class="text-input small"
+                type="number"
+                min="1"
+                value="${manifest.globals.h || 0}"
+            >
+        </div>
+        <div class="field">
+            <label>Background</label>
+            <input id="bgColor" class="color-input" type="color" value="${manifest.globals.bg || '#000000'}">
+        </div>
+    `;
+    gEl.appendChild(gl);
+
+    // === NEW: handlers for canvas width/height ===
+    const canvasWidthInput = document.getElementById('canvasWidth');
+    const canvasHeightInput = document.getElementById('canvasHeight');
+
+    canvasWidthInput.addEventListener('input', e=>{
+        const v = Number(e.target.value) || manifest.globals.w;
+        manifest.globals.w = v;
+        if (workingJson) {
+            workingJson.w = v;
+        }
+        reloadAnimation();
+    });
+
+    canvasHeightInput.addEventListener('input', e=>{
+        const v = Number(e.target.value) || manifest.globals.h;
+        manifest.globals.h = v;
+        if (workingJson) {
+            workingJson.h = v;
+        }
+        reloadAnimation();
+    });
+
+    document.getElementById('bgColor').addEventListener('input', e=>{
+        manifest.globals.bg = e.target.value;
+        // update workingJson's bg field (Lottie expects hex without #, but this is optional)
+        if (workingJson) workingJson.bg = manifest.globals.bg.replace('#','');
+        reloadAnimation();
+    });
+
+    // Texts
+    const textsHeader = document.createElement('div'); textsHeader.innerHTML = '<h3>Text Layers</h3>';
+    tEl.appendChild(textsHeader);
+    manifest.texts.forEach((t, idx)=>{
+        const item = document.createElement('div'); item.className='list-item';
+        item.innerHTML = `
+            <div class="field"><label>Name</label><div class="muted">${t.name}</div></div>
+            <div class="field">
+                <label>Text</label>
+                <input class="text-input" data-idx="${idx}" data-type="text" value="${escapeHtml(t.text)}">
+            </div>
+            <div class="field">
+                <label>Color</label>
+                <input class="color-input" data-idx="${idx}" data-type="color" type="color" value="${t.color}">
+            </div>
+            <div class="field">
+                <label>Size</label>
+                <input class="text-input" data-idx="${idx}" data-type="size" value="${t.size}">
+            </div>
+            <div class="field">
+                <label>Stroke</label>
+                <input class="color-input" data-idx="${idx}" data-type="strokeColor" type="color" value="${t.strokeColor}">
+                <input class="text-input" data-idx="${idx}" data-type="strokeWidth" value="${t.strokeWidth}">
+            </div>
+        `;
+        tEl.appendChild(item);
+    });
+
+    // Shapes
+    const shapesHeader = document.createElement('div'); shapesHeader.innerHTML = '<h3>Shapes / Fills / Strokes</h3>';
+    sEl.appendChild(shapesHeader);
+    manifest.shapes.forEach((s, idx)=>{
+        const item = document.createElement('div'); item.className='list-item';
+        item.innerHTML = `
+            <div class="field"><label>Layer</label><div class="muted">${s.layerName}</div></div>
+            <div class="field"><label>Type</label><div class="muted">${s.type}</div></div>
+            <div class="field">
+                <label>Color</label>
+                <input class="color-input" data-sidx="${idx}" data-stype="shapeColor" type="color" value="${s.color}">
+            </div>
+        `;
+        sEl.appendChild(item);
+    });
+
+    // Attach handlers for text inputs
+    tEl.querySelectorAll('[data-type]').forEach(node=>{
+        node.addEventListener('input', e=>{
+            const idx = parseInt(e.target.dataset.idx,10);
+            const type = e.target.dataset.type;
+            const value = e.target.value;
+            const item = manifest.texts[idx];
+            if(!item) return;
+
+            if(type === 'text') item.text = value;
+            else if(type === 'color') item.color = value;
+            else if(type === 'size') item.size = Number(value) || item.size;
+            else if(type === 'strokeColor') item.strokeColor = value;
+            else if(type === 'strokeWidth') item.strokeWidth = Number(value) || 0;
+
+            const layer = findLayerByIndex(item.id);
+            if(layer) {
+                applyTextProps(layer, {
+                    text: item.text,
+                    color: item.color,
+                    size: item.size,
+                    strokeColor: item.strokeColor,
+                    strokeWidth: item.strokeWidth
+                });
+            }
+            reloadAnimation();
+        });
+    });
+
+    // Shape color handlers
+    sEl.querySelectorAll('[data-stype="shapeColor"]').forEach(node=>{
+        node.addEventListener('input', e=>{
+            const idx = parseInt(e.target.dataset.sidx,10);
+            const item = manifest.shapes[idx];
+            if(!item) return;
+            item.color = e.target.value;
+            applyShapeColor(item.shapeObj, item.color);
+            reloadAnimation();
+        });
+    });
+}
+
+
+function escapeHtml(s){ return (s+'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'); }
+function findLayerByIndex(ind){
+    if(!workingJson || !workingJson.layers) return null;
+    return workingJson.layers.find(l => l.ind === ind || l.ind === Number(ind));
+}
+
+/* Load animation into preview */
+function loadAnimationFromJson(json){
+    if(animation){ try{ animation.destroy(); }catch(e){} animation = null; }
+    previewEl.innerHTML = ''; // clear
+    try{
+        animation = lottie.loadAnimation({
+            container: previewEl,
+            renderer: 'svg',
+            loop: document.getElementById('loopSelect').value === 'true',
+            autoplay: true,
+            animationData: json
+        });
+        animation.setSpeed(Number(document.getElementById('speedRange').value || 1));
+        animation.setDirection(Number(document.getElementById('directionSelect').value || 1));
+    }catch(e){
+        console.error('lottie load error', e);
+    }
+}
+
+/* Reload animation using workingJson */
+function reloadAnimation(){
+    if(!workingJson) return;
+    // Small debounce might help, but keep simple: reload
+    loadAnimationFromJson(workingJson);
+}
+
+/* Replace color everywhere: scans workingJson for color arrays */
+function replaceColorEverywhere(fromHex, toHex){
+    const from = hexToRGBA01(fromHex);
+    const to = hexToRGBA01(toHex);
+    function approxEqual(a,b,eps=0.01){ return Math.abs(a-b) < eps; }
+    function tryReplace(obj){
+        if(!obj || typeof obj !== 'object') return;
+        for(const k in obj){
+            const v = obj[k];
+            if(Array.isArray(v) && v.length >= 3 && typeof v[0] === 'number'){
+                // treat as color candidate (r,g,b, ... optional a)
+                if(approxEqual(v[0], from[0]) && approxEqual(v[1], from[1]) && approxEqual(v[2], from[2])){
+                    v[0] = to[0]; v[1] = to[1]; v[2] = to[2];
+                    if(v.length>3 && typeof v[3] === 'number') v[3] = to[3] || v[3];
+                }
+            } else if(typeof v === 'object') tryReplace(v);
+        }
+    }
+    tryReplace(workingJson);
+    // Rebuild manifest and panel to reflect changes
+    manifest = buildManifest(workingJson);
+    renderPanel();
+    reloadAnimation();
+}
+
+/* Download modified JSON */
+function downloadJson(){
+    if(!workingJson) return;
+    const blob = new Blob([JSON.stringify(workingJson, null, 2)], {type:'application/json'});
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url; a.download = 'lottie-modified.json';
+    document.body.appendChild(a); a.click();
+    a.remove(); URL.revokeObjectURL(url);
+}
+
+/* File handling */
+const dropZone = document.getElementById('dropZone');
+const fileInput = document.getElementById('fileInput');
+
+dropZone.addEventListener('click', ()=>fileInput.click());
+fileInput.addEventListener('change', e=>{
+    if(e.target.files && e.target.files[0]) loadFile(e.target.files[0]);
+});
+['dragenter','dragover'].forEach(ev=>dropZone.addEventListener(ev, e=>{ e.preventDefault(); dropZone.style.borderColor='rgba(255,255,255,0.08)'; }));
+['dragleave','drop'].forEach(ev=>dropZone.addEventListener(ev, e=>{ e.preventDefault(); dropZone.style.borderColor='transparent'; }));
+dropZone.addEventListener('drop', e=>{
+    const f = e.dataTransfer.files[0];
+    if(f) loadFile(f);
+});
+
+function loadFile(file){
+    const reader = new FileReader();
+    reader.onload = function(ev){
+        try {
+            const json = JSON.parse(ev.target.result);
+            originalJson = JSON.parse(JSON.stringify(json));
+            workingJson = JSON.parse(JSON.stringify(json));
+            // Build manifest and render UI
+            manifest = buildManifest(workingJson);
+            renderPanel();
+            // load into lottie
+            document.getElementById('bgColor').value = manifest.globals.bg || '#000000';
+            reloadAnimation();
+        } catch(err){
+            alert('Invalid JSON file');
+            console.error(err);
+        }
+    };
+    reader.readAsText(file);
+}
+
+/* Controls */
+document.getElementById('playBtn').addEventListener('click', ()=>{ if(animation) animation.play(); });
+document.getElementById('pauseBtn').addEventListener('click', ()=>{ if(animation) animation.pause(); });
+document.getElementById('stopBtn').addEventListener('click', ()=>{ if(animation) {animation.stop(); animation.goToAndStop(0,true);} });
+document.getElementById('speedRange').addEventListener('input', e=>{ if(animation) animation.setSpeed(Number(e.target.value)); if(workingJson) manifest.globals.speed = Number(e.target.value); });
+document.getElementById('loopSelect').addEventListener('change', e=>{ if(animation) animation.loop = e.target.value === 'true'; if(workingJson) {/* will pass to loadAnimation on reload */} });
+document.getElementById('directionSelect').addEventListener('change', e=>{ if(animation) animation.setDirection(Number(e.target.value)); });
+
+document.getElementById('replaceColorBtn').addEventListener('click', ()=>{
+    const from = prompt('Replace color: from hex (e.g. #ff0000)');
+    if(!from) return;
+    const to = prompt('Replace color: to hex (e.g. #00ff00)');
+    if(!to) return;
+    replaceColorEverywhere(from, to);
+});
+
+document.getElementById('downloadBtn').addEventListener('click', downloadJson);
+document.getElementById('resetBtn').addEventListener('click', ()=>{
+    if(!originalJson) return;
+    workingJson = JSON.parse(JSON.stringify(originalJson));
+    manifest = buildManifest(workingJson);
+    renderPanel();
+    reloadAnimation();
+});
+
+/* Initial small helper: if page loaded with a sample, optional.
+     Not including sample to keep file local-only. */
+</script>
+</body>
+</html></div>
